@@ -2183,9 +2183,8 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
     // Honeykrisp stock scalar FA (Linux Asahi without coopmat): with row split, K/V loads from the buffer are the
     // bottleneck. Staging them, and 8 subgroups for 16-row blocks, is 1.4x to 2.5x faster (upstream #34428, M3 Max).
     // Without row split (hsk <= 64) staging is slower, so keep the defaults there.
-    // Stock scalar only: FA_COOPMAT1 on 0x6f keeps its own shmem_staging (falsified for quantized KV), and macOS
-    // KosmicKrisp / Intel ANV (driver id 28 / VK_VENDOR_ID_INTEL) never match the Honeykrisp driver id (26).
-    if (ggml_vk_is_honeykrisp(device->driver_id) && !device->coopmat_support &&
+    // This is the scalar tuning path even when the device supports coopmat.
+    if (ggml_vk_is_honeykrisp(device->driver_id) &&
         !device->tunables.agx_tuning_disabled && result.row_split == 4) {
         vk_fa_tuning_params staged = result;
         staged.shmem_staging = 1;
@@ -2268,20 +2267,35 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
     return result;
 }
 
-static vk_fa_tuning_params get_fa_tuning_params_coopmat1(const vk_device& device, uint32_t hsk, uint32_t hsv, uint32_t n_rows, uint32_t n_kv, uint32_t n_kv_heads, ggml_type k_type, ggml_type v_type, bool f32acc, uint32_t qk_ratio, bool kv_rows, bool allow_flip, bool prokv = false) {
+static uint32_t ggml_vk_fa_coopmat1_tile(const vk_device & device, bool f32acc, ggml_type k_type) {
+    const bool honeykrisp = ggml_vk_is_honeykrisp(device->driver_id);
+    const bool f16_16 = device->coopmat_support_16x16x16_f16acc;
+    const bool qk_16 = f32acc ? device->coopmat_support_16x16x16_f32acc : f16_16;
+    // Honeykrisp can advertise different sizes for QK (f16 or f32) and PV (f16).
+    if (qk_16 && (!honeykrisp || f16_16 || k_type == GGML_TYPE_BF16)) {
+        return 16;
+    }
+    return honeykrisp && device->subgroup_size == 32 &&
+           k_type != GGML_TYPE_BF16 && device->coopmat_acc_f16_support && device->coopmat_acc_f32_support &&
+           device->coopmat_m == 8 && device->coopmat_n == 8 && device->coopmat_k == 8 ? 8 : 0;
+}
+
+static vk_fa_tuning_params get_fa_tuning_params_coopmat1(const vk_device& device, uint32_t hsk, uint32_t hsv, uint32_t n_rows, uint32_t n_kv, uint32_t n_kv_heads, ggml_type k_type, ggml_type v_type, bool f32acc, uint32_t qk_ratio, bool kv_rows, bool allow_flip, bool prokv, uint32_t cm1_tile) {
 
     vk_fa_tuning_params result{};
     result.path = FA_COOPMAT1;
     result.kv_rows = kv_rows;
     result.prokv = prokv;
-    if (prokv) {
+    result.cm1_tile = cm1_tile;
+    if (prokv || cm1_tile != 16) {
         allow_flip = false;
     }
 
     const uint32_t D = hsk | hsv;
 
+    // The row reduction handles groups of four Q rows per subgroup.
     const uint32_t coopmat_block_rows = 16;
-    const uint32_t coopmat_block_cols = 16;
+    const uint32_t coopmat_block_cols = cm1_tile;
 
     const uint32_t num_subgroups = 4;
 
@@ -2342,7 +2356,7 @@ static vk_fa_tuning_params get_fa_tuning_params_coopmat1(const vk_device& device
     }
 
     // non-flip shader handles at most two row tiles
-    GGML_ASSERT(result.flip || result.block_rows <= 2 * coopmat_block_rows);
+    GGML_ASSERT(result.flip || result.block_rows <= 2 * cm1_tile);
 
     return result;
 }
@@ -2406,18 +2420,20 @@ vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, 
         path = FA_SCALAR;
     }
 
+    const uint32_t cm1_tile = path == FA_COOPMAT1 ? ggml_vk_fa_coopmat1_tile(device, f32acc, k_type) : 0;
+    if (path == FA_COOPMAT1 && cm1_tile == 0) {
+        path = FA_SCALAR;
+    }
     if (path == FA_COOPMAT1) {
-        bool shape_ok = (f32acc && device->coopmat_support_16x16x16_f32acc) ||
-                        (!f32acc && device->coopmat_support_16x16x16_f16acc);
-        vk_fa_tuning_params params = get_fa_tuning_params_coopmat1(device, hsk, hsv, n_rows, n_kv, n_kv_heads, k_type, v_type, f32acc, qk_ratio, kv_rows, allow_flip, use_prokv);
+        vk_fa_tuning_params params = get_fa_tuning_params_coopmat1(device, hsk, hsv, n_rows, n_kv, n_kv_heads, k_type, v_type, f32acc, qk_ratio, kv_rows, allow_flip, use_prokv, cm1_tile);
         bool shmem_ok = ggml_vk_flash_attn_coopmat_shmem_support(device, params, hsk, hsv, f32acc, k_type, v_type);
         if (!shmem_ok && params.flip) {
             allow_flip = false;
-            params = get_fa_tuning_params_coopmat1(device, hsk, hsv, n_rows, n_kv, n_kv_heads, k_type, v_type, f32acc, qk_ratio, kv_rows, allow_flip, use_prokv);
+            params = get_fa_tuning_params_coopmat1(device, hsk, hsv, n_rows, n_kv, n_kv_heads, k_type, v_type, f32acc, qk_ratio, kv_rows, allow_flip, use_prokv, cm1_tile);
             shmem_ok = ggml_vk_flash_attn_coopmat_shmem_support(device, params, hsk, hsv, f32acc, k_type, v_type);
         }
 
-        if (!shape_ok || !shmem_ok) {
+        if (!shmem_ok) {
             path = FA_SCALAR;
         }
     }
@@ -2431,7 +2447,7 @@ vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, 
     case FA_SCALAR:
         return get_fa_tuning_params_scalar(device, hsk, hsv, n_rows, n_kv, k_type, v_type, f32acc, kv_rows, use_prokv);
     case FA_COOPMAT1:
-        return get_fa_tuning_params_coopmat1(device, hsk, hsv, n_rows, n_kv, n_kv_heads, k_type, v_type, f32acc, qk_ratio, kv_rows, allow_flip, use_prokv);
+        return get_fa_tuning_params_coopmat1(device, hsk, hsv, n_rows, n_kv, n_kv_heads, k_type, v_type, f32acc, qk_ratio, kv_rows, allow_flip, use_prokv, cm1_tile);
     case FA_COOPMAT2:
         return get_fa_tuning_params_coopmat2(device, hsk, hsv, n_rows, n_kv, k_type, v_type, f32acc, kv_rows);
     default:
@@ -2465,7 +2481,7 @@ vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_
 
     const uint32_t subgroup_size = params.disable_subgroups ? 0 : params.subgroup_size;
 
-    return vk_fa_pipeline_state{hsk, hsv, params.block_rows, params.block_cols, params.d_split, params.row_split, params.shmem_staging, params.path, params.workgroup_size, subgroup_size, aligned, f32acc, flags, params.limit_occupancy_shmem, k_type, v_type, bias_bins, gqa_tok};
+    return vk_fa_pipeline_state{hsk, hsv, params.block_rows, params.block_cols, params.d_split, params.row_split, params.shmem_staging, params.path, params.workgroup_size, subgroup_size, aligned, f32acc, flags, params.limit_occupancy_shmem, k_type, v_type, bias_bins, gqa_tok, params.cm1_tile};
 }
 
 static uint32_t fa_block_bytes(ggml_type t) {
@@ -2500,6 +2516,7 @@ static std::vector<uint32_t> get_fa_spec_constants(const vk_device& device, cons
         /*16 BiasBins        */ state.bias_bins,
         /*17 GQA_TOK         */ state.gqa_tok,
         /*18 FP8_K           */ (state.flags & FA_FLAG_FP8) ? device->coopmat_fp8_k : 16u,
+        /*19 CM1_TILE        */ state.cm1_tile,
     };
 }
 
@@ -11011,7 +11028,6 @@ vk_device ggml_vk_get_device(size_t idx) {
 
 #if defined(VK_KHR_cooperative_matrix)
         device->coopmat_support = device->coopmat_support && coopmat_features.cooperativeMatrix;
-        device->coopmat1_fa_support = device->coopmat_support && device->subgroup_require_full_support;
 #endif
 
 #if defined(GGML_VULKAN_COOPMAT_MAINTENANCE1_GLSLC_SUPPORT)
@@ -11217,6 +11233,19 @@ vk_device ggml_vk_get_device(size_t idx) {
 
             VK_LOG_DEBUG("ggml_vulkan: Cooperative Matrix Shapes: " << cm_props.size());
 
+            if (ggml_vk_is_honeykrisp(device->driver_id)) {
+                // Select native 8x8x8 before recording accumulator support for that shape.
+                for (const auto & prop : cm_props) {
+                    if (prop.MSize == 8 && prop.NSize == 8 && prop.KSize == 8 &&
+                        prop.AType == VK_COMPONENT_TYPE_FLOAT16_KHR && prop.BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                        prop.CType == VK_COMPONENT_TYPE_FLOAT32_KHR && prop.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                        prop.scope == VK_SCOPE_SUBGROUP_KHR && !prop.saturatingAccumulation) {
+                        device->coopmat_m = device->coopmat_n = device->coopmat_k = 8;
+                        break;
+                    }
+                }
+            }
+
             for (auto& prop : cm_props) {
                 VK_LOG_DEBUG("ggml_vulkan: M: " << prop.MSize << " N: " << prop.NSize << " K: " << prop.KSize << " A: " << vk::to_string((vk::ComponentTypeKHR)prop.AType) << " B: " << vk::to_string((vk::ComponentTypeKHR)prop.BType) << " C: " << vk::to_string((vk::ComponentTypeKHR)prop.CType) << " Result: " << vk::to_string((vk::ComponentTypeKHR)prop.ResultType) << " saturatingAccumulation: " << prop.saturatingAccumulation << " scope: " << vk::to_string((vk::ScopeKHR)prop.scope));
 
@@ -11330,6 +11359,7 @@ vk_device ggml_vk_get_device(size_t idx) {
             }
         }
 
+        device->coopmat1_fa_support = device->coopmat_support && device->subgroup_require_full_support;
         if (device->coopmat_support) {
             device_extensions.push_back("VK_KHR_cooperative_matrix");
         }
@@ -16917,7 +16947,7 @@ bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_
     const uint32_t Br = params.block_rows;
     const uint32_t Bc = params.block_cols;
 
-    const uint32_t MatBr = 16, MatBc = 16;
+    const uint32_t MatBr = params.cm1_tile, MatBc = params.cm1_tile;
 
     const uint32_t row_split = Bc / MatBc;
 
@@ -16937,7 +16967,7 @@ bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_
     const uint32_t Qf = fp8 ? Br * (hsk_pad / 4 + 4) * u8vec4 : (params.q_in_regs ? 1 : Br * qstride) * f16vec4;
 
     const uint32_t psh_stride = Br / 4 + 2;
-    const uint32_t qchunk_stride = 4 * 16 / 4 + 2;
+    const uint32_t qchunk_stride = 4 * params.cm1_tile / 4 + 2;
     const uint32_t Psh = fp8 ? Bc * (Br / 4 + 4) * u8vec4 : std::max(Bc * psh_stride, params.q_in_regs ? Br * qchunk_stride : 0) * f16vec4;
 
     const uint32_t sfshstride = (hsk <= 128) ? (Br + 8) : Br;
@@ -17474,7 +17504,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         fa_at_override = ggml_vk_tier13_query_fa_override(
             ctx->device, tuning_params, k_type_eff, v_type_eff,
             N, KV, HSK, N <= max_gqa, 1u, 32u);
-        if (fa_at_override.tile_overridden) {
+        if (fa_at_override.tile_overridden && tuning_params.cm1_tile == 16) {
             vk_fa_tuning_params cand = tuning_params;
             cand.block_rows = fa_at_override.block_rows;
             cand.block_cols = fa_at_override.block_cols;
