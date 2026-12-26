@@ -1110,6 +1110,7 @@ static uint32_t ggml_vk_agx_detect_cores(const char * device_name) {
     }
 #endif
     if (device_name) {
+        if (strstr(device_name, "Apple M5 Max")) return 40u;
         if (strstr(device_name, "Apple M4 Max")) return 40u;
         if (strstr(device_name, "Apple M4 Pro")) return 20u;
         if (strstr(device_name, "Apple M4")) return 10u;
