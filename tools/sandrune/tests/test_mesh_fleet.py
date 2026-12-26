@@ -40,6 +40,46 @@ _ENV_CODE_MODE = {} if sys.platform == "linux" else {"SANDRUNE_ALLOW_UNSANDBOXED
 _EMPTY_TOPO = {"nodes": [], "counts": {}, "tailscale": {"available": False}}
 
 
+class TestLocalInterconnects(unittest.TestCase):
+    def test_linux_without_ip_keeps_lan_detection(self):
+        with mock.patch.object(mesh_node.platform, "system", return_value="Linux"), \
+             mock.patch.object(mesh_node.subprocess, "run", side_effect=FileNotFoundError("ip")), \
+             mock.patch.object(mesh_node.Path, "is_dir", return_value=False), \
+             mock.patch.object(mesh, "detect_primary_lan_ip", return_value="192.168.77.10"), \
+             mock.patch.object(mesh, "detect_local_tailnet_ip", return_value=None):
+            self.assertEqual(mesh_node.detect_local_interconnects(), (False, [
+                {"kind": "lan", "ip": "192.168.77.10", "label": "lan"},
+            ]))
+
+    def test_linux_thunderbolt_uses_driver_and_only_advertises_private_live_addresses(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            names = ("renamed-tb", "thunderbolt9", "unplugged-tb", "missing-driver")
+            for name, driver in zip(names, ("thunderbolt-net", "virtio_net", "thunderbolt-net")):
+                device = root / "sys/class/net" / name / "device"
+                device.mkdir(parents=True)
+                (device / "driver").symlink_to(root / "sys/bus/thunderbolt/drivers" / driver)
+            links = [
+                {"ifname": name, "flags": flags, "addr_info": [{"local": ip} for ip in ips]}
+                for name, flags, ips in (
+                    (names[0], ["UP", "LOWER_UP"], ("192.168.77.1", "fd00::1", "8.8.8.8", "fe80::1")),
+                    (names[1], ["UP", "LOWER_UP"], ("192.168.77.2",)),
+                    (names[2], ["UP"], ("192.168.77.3",)),
+                    (names[3], ["UP", "LOWER_UP"], ("192.168.77.4",)),
+                )
+            ]
+            result = subprocess.CompletedProcess([], 0, json.dumps(links))
+            with mock.patch.object(mesh_node.platform, "system", return_value="Linux"), \
+                 mock.patch.object(mesh_node, "Path", side_effect=lambda path: root / path.lstrip("/")), \
+                 mock.patch.object(mesh_node.subprocess, "run", return_value=result), \
+                 mock.patch.object(mesh, "detect_primary_lan_ip", return_value="192.168.77.1"), \
+                 mock.patch.object(mesh, "detect_local_tailnet_ip", return_value=None):
+                self.assertEqual(mesh_node.detect_local_interconnects(), (False, [
+                    {"kind": "thunderbolt", "ip": "192.168.77.1", "label": names[0]},
+                    {"kind": "thunderbolt", "ip": "fd00::1", "label": names[0]},
+                ]))
+
+
 def _load_tui():
     return _ts.load_cli_module("_tui_wave1_test", "sandrune-tui")
 

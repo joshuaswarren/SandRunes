@@ -367,6 +367,36 @@ def _probe_vram_info() -> tuple[float | None, float | None]:
     return avail_gib, total_gib
 
 
+def _detect_linux_thunderbolt() -> list[dict[str, str]]:
+    try:
+        res = subprocess.run(
+            ["ip", "-j", "address", "show", "up"],
+            capture_output=True, text=True, timeout=1.5, check=True,
+        )
+        links = json.loads(res.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return []
+
+    found = []
+    for link in links:
+        if "LOWER_UP" not in link["flags"]:
+            continue
+        name = link["ifname"]
+        try:
+            if (Path("/sys/class/net") / name / "device/driver").readlink().name != "thunderbolt-net":
+                continue
+        except OSError:
+            continue
+        for addr in link.get("addr_info", []):
+            try:
+                canon, transport = mesh.classify_mesh_host(addr["local"])
+            except ValueError:
+                continue
+            if transport in ("lan", "tailnet"):
+                found.append({"kind": "thunderbolt", "ip": canon, "label": _sanitize_text(name, 32)})
+    return found
+
+
 def detect_local_interconnects() -> tuple[bool, list[dict[str, str]]]:
     """
     Detect RDMA, Thunderbolt, LAN, and Tailnet interconnects without exposing
@@ -385,7 +415,8 @@ def detect_local_interconnects() -> tuple[bool, list[dict[str, str]]]:
                     interfaces.append({"kind": "rdma", "ip": lan_ip_ib, "label": _sanitize_text(devs[0], 32)})
         except OSError:
             pass
-    if platform.system() == "Darwin":
+    system = platform.system()
+    if system == "Darwin":
         global _TB_CACHE_AT, _TB_CACHE_IFACES
         cached_tb: list[dict[str, str]] | None = None
         with _CACHE_LOCK:
@@ -419,6 +450,8 @@ def detect_local_interconnects() -> tuple[bool, list[dict[str, str]]]:
                 _TB_CACHE_IFACES = tb_found
                 _TB_CACHE_AT = time.monotonic()
             interfaces.extend(tb_found)
+    elif system == "Linux":
+        interfaces.extend(_detect_linux_thunderbolt())
     lan_ip = mesh.detect_primary_lan_ip()
     if lan_ip and not any(it["ip"] == lan_ip and it["kind"] in ("rdma", "thunderbolt") for it in interfaces):
         interfaces.append({"kind": "lan", "ip": lan_ip, "label": "lan"})
