@@ -367,6 +367,37 @@ def _probe_vram_info() -> tuple[float | None, float | None]:
     return avail_gib, total_gib
 
 
+def _detect_linux_thunderbolt() -> list[dict[str, str]]:
+    try:
+        res = subprocess.run(
+            ["ip", "-j", "address", "show", "up"],
+            check=True, capture_output=True, text=True, timeout=1.5,
+        )
+        links = json.loads(res.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return []
+
+    interfaces: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for link in links:
+        name = link["ifname"]
+        try:
+            driver = Path("/sys/class/net", name, "device", "driver").readlink().name
+        except OSError:
+            continue
+        if driver != "thunderbolt-net":
+            continue
+        for address in link.get("addr_info", ()):
+            try:
+                canon, transport = mesh.classify_mesh_host(address["local"])
+            except ValueError:
+                continue
+            if transport in ("lan", "tailnet") and canon not in seen:
+                interfaces.append({"kind": "thunderbolt", "ip": canon, "label": _sanitize_text(name, 32)})
+                seen.add(canon)
+    return interfaces
+
+
 def detect_local_interconnects() -> tuple[bool, list[dict[str, str]]]:
     """
     Detect RDMA, Thunderbolt, LAN, and Tailnet interconnects without exposing
@@ -419,6 +450,8 @@ def detect_local_interconnects() -> tuple[bool, list[dict[str, str]]]:
                 _TB_CACHE_IFACES = tb_found
                 _TB_CACHE_AT = time.monotonic()
             interfaces.extend(tb_found)
+    elif platform.system() == "Linux":
+        interfaces.extend(_detect_linux_thunderbolt())
     lan_ip = mesh.detect_primary_lan_ip()
     if lan_ip and not any(it["ip"] == lan_ip and it["kind"] in ("rdma", "thunderbolt") for it in interfaces):
         interfaces.append({"kind": "lan", "ip": lan_ip, "label": "lan"})

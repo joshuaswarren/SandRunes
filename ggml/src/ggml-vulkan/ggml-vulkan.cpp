@@ -1110,6 +1110,9 @@ static uint32_t ggml_vk_agx_detect_cores(const char * device_name) {
     }
 #endif
     if (device_name) {
+        // T6050 is shared by M5 Pro, Max and Ultra. Use the Max GPU name
+        // and default to the full SKU, as for M4 Max; binned parts can override it.
+        if (strstr(device_name, "Apple M5 Max") || strstr(device_name, "G17C")) return 40u;
         if (strstr(device_name, "Apple M4 Max")) return 40u;
         if (strstr(device_name, "Apple M4 Pro")) return 20u;
         if (strstr(device_name, "Apple M4")) return 10u;
@@ -2395,7 +2398,7 @@ vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, 
     }
 
     if (path == FA_COOPMAT2 && k_type == GGML_TYPE_BF16 && !device->coopmat2_bf16_support) {
-        path = FA_COOPMAT1;
+        path = device->coopmat1_fa_support ? FA_COOPMAT1 : FA_SCALAR;
     }
     if (path == FA_COOPMAT1 && k_type == GGML_TYPE_BF16 && !device->coopmat_bf16_support) {
         path = FA_SCALAR;
@@ -11011,7 +11014,6 @@ vk_device ggml_vk_get_device(size_t idx) {
 
 #if defined(VK_KHR_cooperative_matrix)
         device->coopmat_support = device->coopmat_support && coopmat_features.cooperativeMatrix;
-        device->coopmat1_fa_support = device->coopmat_support && device->subgroup_require_full_support;
 #endif
 
 #if defined(GGML_VULKAN_COOPMAT_MAINTENANCE1_GLSLC_SUPPORT)
@@ -11330,6 +11332,11 @@ vk_device ggml_vk_get_device(size_t idx) {
             }
         }
 
+        // Honeykrisp's 8x8x8 AGX tile stays available to matmul and GDN, not Flash Attention.
+        const bool honeykrisp_8x8x8 = ggml_vk_is_honeykrisp(device->driver_id) &&
+                device->coopmat_m == 8u && device->coopmat_n == 8u && device->coopmat_k == 8u;
+        device->coopmat1_fa_support = device->coopmat_support && device->subgroup_require_full_support &&
+                !honeykrisp_8x8x8;
         if (device->coopmat_support) {
             device_extensions.push_back("VK_KHR_cooperative_matrix");
         }

@@ -171,6 +171,31 @@ class _MockSSEChatHandler(http.server.BaseHTTPRequestHandler):
 
 
 class TestMeshNodeAndDiscovery(unittest.TestCase):
+    def test_linux_thunderbolt_interconnect_uses_driver_binding(self) -> None:
+        links = [
+            {"ifname": "enp4s0", "addr_info": [
+                {"local": "169.254.5.1"}, {"local": "8.8.8.8"},
+                {"local": "10.50.0.1"}, {"local": "fd12::1"},
+            ]},
+            {"ifname": "thunderbolt0", "addr_info": [{"local": "10.60.0.1"}]},
+        ]
+        drivers = {"enp4s0": "../../drivers/thunderbolt-net", "thunderbolt0": "../../drivers/virtio_net"}
+        with (
+            mock.patch.object(mesh_node.platform, "system", return_value="Linux"),
+            mock.patch.object(mesh_node.Path, "readlink", autospec=True,
+                              side_effect=lambda path: Path(drivers[path.parent.parent.name])),
+            mock.patch.object(mesh_node.subprocess, "run",
+                              return_value=subprocess.CompletedProcess([], 0, json.dumps(links))),
+            mock.patch.object(mesh, "detect_primary_lan_ip", return_value="10.50.0.1"),
+            mock.patch.object(mesh, "detect_local_tailnet_ip", return_value=None),
+        ):
+            _, interfaces = mesh_node.detect_local_interconnects()
+
+        self.assertEqual(interfaces, [
+            {"kind": "thunderbolt", "ip": "10.50.0.1", "label": "enp4s0"},
+            {"kind": "thunderbolt", "ip": "fd12::1", "label": "enp4s0"},
+        ])
+
     def test_role_classification_and_tailnet_link_modes(self) -> None:
         for mode, srv_list, has_rpc, expected in (
             ("client-only", [{"status": "online"}], True, "client-only"),
