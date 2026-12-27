@@ -3516,6 +3516,13 @@ static bool ggml_vk_mxfp4_shape_sb16_eligible(const vk_device & dev, const ggml_
     if (base->type != GGML_TYPE_MXFP4) {
         return false;
     }
+#if defined(__linux__)
+    // Avoid a second pass over each 816 MiB NemoChonk down bank; the K=768 up banks already use AoS.
+    if (base->ne[0] == 4096 && base->ne[1] == 768 && base->ne[2] == 512 &&
+        dev->uma && strstr(dev->properties.deviceName.data(), "Apple M5 Max") != nullptr) {
+        return false;
+    }
+#endif
     if (base->ne[3] != 1 || base->ne[0] < 512 || (base->ne[0] % 512) != 0) {
         return false;
     }
