@@ -289,6 +289,27 @@ void test_p1_kv_cache_regression(
            ggml_type_name(kv_type), (long long)width);
 }
 
+void test_streamed_mxfp4(ggml_backend_t vk, std::mt19937 & rng) {
+    ggml_context_ptr ctx(ggml_init({ ggml_tensor_overhead() * 2, nullptr, true }));
+    ggml_tensor * prefix = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 1024);
+    ggml_tensor * w = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_MXFP4, 4096, 768, 2);
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), vk));
+    GGML_ASSERT(buf);
+    ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    std::vector<uint8_t> guard(ggml_nbytes(prefix), 42);
+    ggml_backend_tensor_set(prefix, guard.data(), 0, guard.size());
+    const auto data = make_quant_data(w->type, w->ne[0], ggml_nrows(w), rng);
+    // The loader's 1 MiB chunks straddle both superblock and repack window boundaries.
+    const size_t chunk = 1024 * 1024;
+    for (size_t off = 0; off < data.size(); off += chunk) {
+        ggml_backend_tensor_set_async(vk, w, data.data() + off, off, std::min(chunk, data.size() - off));
+    }
+    ggml_backend_synchronize(vk);
+    verify_bytes_exact(w, data, "streamed MXFP4 experts");
+    verify_bytes_exact(prefix, guard, "streamed MXFP4 prefix");
+}
+
 void test_p1_2_partial_transfers_for_type(
         ggml_backend_t vk,
         ggml_backend_t cpu,
@@ -980,6 +1001,7 @@ int main(int argc, char ** argv) {
 
     // MXFP4_SB16 E8M0 no-Inf*0-NaN & sh_agx_pair overflow safety regression
     test_mxfp4_sb16_bounds_regression(vk.get(), vk_buft);
+    test_streamed_mxfp4(vk.get(), rng);
 
     printf("ALL VK SOA INTEGRITY TESTS PASSED\n");
     return 0;

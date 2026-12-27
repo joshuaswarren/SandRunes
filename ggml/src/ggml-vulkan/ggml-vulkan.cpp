@@ -24141,11 +24141,15 @@ static void ggml_vk_soa_repack_streamed(
     size_t done = 0;
     bool ok = true;
     try {
+        // The transaction owns the entire tensor. Make its upload visible once, not once per window.
+        const uint8_t * mapped = ggml_vk_buffer_map_read(buf);
         while (done < total) {
             const size_t n_sb = std::min(window_sb, (total - done) / sb);
             const size_t span = n_sb * sb;
-            ggml_vk_buffer_read(buf, base_off + done, aos.data(), span);
-            ggml_vk_soa_pack(layout, soa.data(), aos.data(), n_sb);
+            if (!mapped) {
+                ggml_vk_buffer_read(buf, base_off + done, aos.data(), span);
+            }
+            ggml_vk_soa_pack(layout, soa.data(), mapped ? mapped + base_off + done : aos.data(), n_sb);
             ggml_vk_buffer_write(buf, base_off + done, soa.data(), span);
             done += span;
         }

@@ -883,6 +883,29 @@ static bool ggml_vk_buffer_host_read_direct(const vk_buffer & buf) {
     return (buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible) && buf->device->uma && !slow_host_read;
 }
 
+static void ggml_vk_host_read_barrier(vk_device & device) {
+    vk_context subctx = ggml_vk_begin_sync_ctx(device, device->compute_queue->cmd_pool);
+    subctx->s->buffer->buf.pipelineBarrier(
+        vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer,
+        vk::PipelineStageFlagBits::eHost,
+        {},
+        { { vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite,
+            vk::AccessFlagBits::eHostRead } },
+        {}, {});
+    ggml_vk_submit_sync(device, subctx);
+}
+
+// The caller must exclude concurrent writes to the range until it finishes reading.
+const uint8_t * ggml_vk_buffer_map_read(const vk_buffer & src) {
+    if (!ggml_vk_buffer_host_read_direct(src)) {
+        return nullptr;
+    }
+    GGML_ASSERT(src->memory_property_flags & vk::MemoryPropertyFlagBits::eHostCoherent);
+    std::lock_guard<std::recursive_mutex> guard(src->device->mutex);
+    ggml_vk_host_read_barrier(src->device);
+    return static_cast<const uint8_t *>(src->ptr);
+}
+
 void ggml_vk_buffer_read_2d(vk_buffer& src, size_t offset, void * dst, size_t spitch, size_t dpitch, size_t width, size_t height) {
     VK_LOG_DEBUG("ggml_vk_buffer_read_2d(" << src->buffer << ", " << offset << ", " << width << ", " << height << ")");
 
@@ -890,15 +913,7 @@ void ggml_vk_buffer_read_2d(vk_buffer& src, size_t offset, void * dst, size_t sp
         GGML_ASSERT(src->memory_property_flags & vk::MemoryPropertyFlagBits::eHostCoherent);
 
         std::lock_guard<std::recursive_mutex> guard(src->device->mutex);
-        vk_context subctx = ggml_vk_begin_sync_ctx(src->device, src->device->compute_queue->cmd_pool);
-        subctx->s->buffer->buf.pipelineBarrier(
-            vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer,
-            vk::PipelineStageFlagBits::eHost,
-            {},
-            { { vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite,
-                vk::AccessFlagBits::eHostRead } },
-            {}, {});
-        ggml_vk_submit_sync(src->device, subctx);
+        ggml_vk_host_read_barrier(src->device);
 
         if (width == spitch && width == dpitch) {
             memcpy(dst, (const uint8_t *) src->ptr + offset, width * height);
@@ -1147,15 +1162,7 @@ void ggml_vk_buffer_read_n(const vk_buffer_region * regions, size_t n) {
     std::lock_guard<std::recursive_mutex> guard(device->mutex);
 
     if (!direct.empty()) {
-        vk_context subctx = ggml_vk_begin_sync_ctx(device, device->compute_queue->cmd_pool);
-        subctx->s->buffer->buf.pipelineBarrier(
-            vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer,
-            vk::PipelineStageFlagBits::eHost,
-            {},
-            { { vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite,
-                vk::AccessFlagBits::eHostRead } },
-            {}, {});
-        ggml_vk_submit_sync(device, subctx);
+        ggml_vk_host_read_barrier(device);
 
         for (const auto & r : direct) {
             memcpy(r.host, (const uint8_t *) r.buf->ptr + r.offset, r.size);
