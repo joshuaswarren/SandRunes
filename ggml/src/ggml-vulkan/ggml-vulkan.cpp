@@ -25906,7 +25906,8 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
     return true;
 }
 
-#define GGML_VK_MOE_REDUCE_MAX_EXPERTS 8
+// MUL + N views + N-1 adds must fit the positive bits of fused_ops_write_mask.
+static constexpr int GGML_VK_MOE_REDUCE_MAX_EXPERTS = std::numeric_limits<int>::digits / 2;
 
 // Mirrors Metal's ops_moe_reduce: MUL(experts, weights) followed by one VIEW per
 // expert and one ADD per additional expert. Collapses the weighted expert sum
@@ -28321,9 +28322,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         // the fused result in an elementwise-way. This affects whether the memory for
         // the src is allowed to overlap the memory for the destination.
         // The array is sized to handle the largest fusion (asserted later).
-        // The MoE expert reduction (GGML_VK_MOE_REDUCE_MAX_EXPERTS == 8) is the widest:
-        // MUL + 8 VIEW + 7 ADD == 16 nodes, i.e. 15 additional fused ops.
-        bool op_srcs_fused_elementwise[16];
+        bool op_srcs_fused_elementwise[2 * GGML_VK_MOE_REDUCE_MAX_EXPERTS];
 
         ctx->fused_topk_moe_mode = TOPK_MOE_COUNT;
         ctx->fused_topk_moe_scale = false;
@@ -28377,7 +28376,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 fusion_string = "MUL_MAT_ID_ADD_ID";
                 op_srcs_fused_elementwise[0] = false;
                 op_srcs_fused_elementwise[1] = true;
-            } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_MUL_MAT_ID, GGML_OP_MUL })) {
+            } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_MUL_MAT_ID, GGML_OP_MUL }) &&
+                       // Leave the MUL for a full weighted reduction rather than dispatching the ADD chain.
+                       !ggml_vk_can_fuse_moe_reduce(ctx, cgraph, i + 1, moe_reduce_n_expert_used)) {
                 ctx->num_additional_fused_ops = 1;
                 fusion_string = "MUL_MAT_ID_MUL";
                 op_srcs_fused_elementwise[0] = false;

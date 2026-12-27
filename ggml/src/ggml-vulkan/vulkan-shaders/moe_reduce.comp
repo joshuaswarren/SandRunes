@@ -32,8 +32,9 @@ void main() {
     const uint n_expert_used = p.n_expert_used;
     const uint base = row * n_expert_used * p.ne0 + col;
 
-    float sum = 0.0f;
-    for (uint e = 0; e < n_expert_used; ++e) {
+    // Match the separate MUL and left-to-right ADDs, including rounding before each add.
+    precise float sum = data_a[base] * data_b[row * n_expert_used];
+    for (uint e = 1; e < n_expert_used; ++e) {
         sum += data_a[base + e * p.ne0] * data_b[row * n_expert_used + e];
     }
 

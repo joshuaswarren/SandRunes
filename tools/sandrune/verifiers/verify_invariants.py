@@ -166,7 +166,7 @@ SOURCE_CONTRACTS: dict[str, list[tuple[str, tuple[str, ...]]]] = {
     "moe_reduce_fusion": [
         ("ggml/src/ggml-vulkan/vulkan-shaders/moe_reduce.comp", ("layout(",)),
         ("ggml/src/ggml-vulkan/ggml-vulkan-types.h", ("vk_pipeline pipeline_moe_reduce_f32;",)),
-        ("ggml/src/ggml-vulkan/ggml-vulkan.cpp", ("#define GGML_VK_MOE_REDUCE_MAX_EXPERTS 8", "moe_reduce")),
+        ("ggml/src/ggml-vulkan/ggml-vulkan.cpp", ("GGML_VK_MOE_REDUCE_MAX_EXPERTS = std::numeric_limits<int>::digits / 2", "moe_reduce")),
     ],
     "mxfp4_sb16": [
         ("ggml/src/ggml-vulkan/vulkan-shaders/ggml_type_ids.glsl", ("#define GGML_TYPE_MXFP4_SB16 145u",)),
