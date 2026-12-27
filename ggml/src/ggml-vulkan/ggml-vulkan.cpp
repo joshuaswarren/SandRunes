@@ -8586,6 +8586,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_upscale_bilinear_antialias_f32, "upscale_f32", upscale_f32_len, upscale_f32_data, "main", 2, sizeof(vk_op_upscale_push_constants), {512, 1, 1}, {GGML_SCALE_MODE_BILINEAR | GGML_SCALE_FLAG_ANTIALIAS}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_mul_mat_scale_f32, "mul_mat_scale_f32", mul_mat_scale_f32_len, mul_mat_scale_f32_data, "main", 3, sizeof(vk_op_mul_mat_scale_push_constants), {256, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_mul_mat_small_k_f32, "mul_mat_small_k_f32", mul_mat_small_k_f32_len, mul_mat_small_k_f32_data, "main", 3, 3 * sizeof(uint32_t), {128, 1, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_pad_f32, "pad_f32", pad_f32_len, pad_f32_data, "main", 2, sizeof(vk_op_pad_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_pad_reflect_1d_f32, "pad_reflect_1d_f32", pad_reflect_1d_f32_len, pad_reflect_1d_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
@@ -15929,6 +15930,20 @@ static void ggml_vk_mul_mat_vec_fused(
     }
 }
 
+static bool ggml_vk_can_use_mul_mat_small_k(const ggml_backend_vk_context * ctx, const ggml_tensor * dst) {
+    const ggml_tensor * a = dst->src[0];
+    const ggml_tensor * b = dst->src[1];
+    const int64_t k = a->ne[0], m = a->ne[1];
+    const auto max_range = ctx->device->properties.limits.maxStorageBufferRange;
+    return ((k == 3 && (m == 1 || m == 3)) || (k == 1 && m == 3)) &&
+           dst->ne[1] > mul_mat_vec_max_cols && ctx->num_additional_fused_ops == 0 &&
+           a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+           ggml_is_matrix(a) && ggml_is_matrix(b) &&
+           ggml_is_contiguous(a) && ggml_is_contiguous(b) && ggml_is_contiguous(dst) &&
+           ggml_nbytes(b) <= max_range && ggml_nbytes(dst) <= max_range &&
+           get_misalign_bytes(ctx, a) == 0 && get_misalign_bytes(ctx, b) == 0 && get_misalign_bytes(ctx, dst) == 0;
+}
+
 void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
     if (ctx->fused_mul_mat_vec_mode != FUSED_MMV_NONE) {
         ggml_vk_mul_mat_vec_fused(ctx, subctx, cgraph, node_idx);
@@ -15993,6 +16008,16 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
                src0->ne[1] <= ctx->device->properties.limits.maxComputeWorkGroupCount[1] &&
                src1->ne[2] <= ctx->device->properties.limits.maxComputeWorkGroupCount[2]) {
         ggml_vk_mul_mat_vec_nc_f16_f32(ctx, subctx, cgraph, node_idx);
+    } else if (ggml_vk_can_use_mul_mat_small_k(ctx, dst)) {
+        // NemoChonk's three-stream reads also match the swapped matvec below, but K=3 leaves most lanes idle.
+        vk_pipeline pipeline = ctx->device->pipeline_mul_mat_small_k_f32;
+        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+        const std::array<uint32_t, 3> pc = { (uint32_t)src0->ne[0], (uint32_t)src0->ne[1], (uint32_t)src1->ne[1] };
+        const uint64_t max_cols = (uint64_t)ctx->device->properties.limits.maxComputeWorkGroupCount[0] * pipeline->wg_denoms[0];
+        const uint32_t cols = (uint32_t)std::min<uint64_t>(pc[2], max_cols);
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+            { ggml_vk_tensor_subbuffer(ctx, src0), ggml_vk_tensor_subbuffer(ctx, src1), ggml_vk_tensor_subbuffer(ctx, dst) },
+            pc, { cols, 1, 1 });
     // With one output row, B^T*A has the same flat output as A^T*B.
     } else if (ctx->num_additional_fused_ops == 0 &&
                (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16) &&

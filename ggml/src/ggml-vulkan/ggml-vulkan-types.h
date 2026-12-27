@@ -1235,6 +1235,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_matmul_split_k_reduce;
     vk_pipeline pipeline_matmul_stream_k_fixup;
     vk_pipeline pipeline_mul_mat_scale_f32;
+    vk_pipeline pipeline_mul_mat_small_k_f32;
     vk_pipeline pipeline_quantize_q8_1_x4;
     uint32_t q1_0_plane_bits = 8u;
     uint32_t q1_0_sg_size    = 0u;

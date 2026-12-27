@@ -1,0 +1,32 @@
+#version 450
+
+// Contiguous F32 stream projections: (K,M) = (3,1), (3,3) or (1,3).
+// One invocation owns a whole column, reusing B without a subgroup reduction.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform parameter { uint K; uint M; uint N; } p;
+layout(binding = 0, std430) readonly buffer A { float a[]; };
+layout(binding = 1, std430) readonly buffer B { float b[]; };
+layout(binding = 2, std430) writeonly buffer D { float d[]; };
+
+float row_dot(uint i, vec3 x) {
+    return a[i] * x.x + a[i + 1] * x.y + a[i + 2] * x.z;
+}
+
+void main() {
+    const uint step = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    for (uint col = gl_GlobalInvocationID.x; col < p.N; col += step) {
+        if (p.K == 1) {
+            float x = b[col];
+            d[3 * col    ] = a[0] * x;
+            d[3 * col + 1] = a[1] * x;
+            d[3 * col + 2] = a[2] * x;
+        } else {
+            vec3 x = vec3(b[3 * col], b[3 * col + 1], b[3 * col + 2]);
+            d[p.M * col] = row_dot(0, x);
+            if (p.M == 3) {
+                d[3 * col + 1] = row_dot(3, x);
+                d[3 * col + 2] = row_dot(6, x);
+            }
+        }
+    }
+}
