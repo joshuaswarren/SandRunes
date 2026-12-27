@@ -1189,9 +1189,19 @@ oecp_status_t llama_oecp_uds_handle_client_fd(oecp_engine_t * eng, int client_fd
             case OECP_UDS_OP_PING:
                 break;
             case OECP_UDS_OP_GET_CAPABILITIES: {
-                reply.resize(4096);
                 size_t out_n = 0;
-                st = oecp_get_capabilities_json(eng, reinterpret_cast<char *>(reply.data()), reply.size(), &out_n);
+                const auto get_caps = [&](size_t cap) {
+                    reply.resize(cap);
+                    return oecp_get_capabilities_json(eng, reinterpret_cast<char *>(reply.data()), cap, &out_n);
+                };
+                st = get_caps(4096);
+                if (st == OECP_ERR_CAPACITY && out_n <= OECP_UDS_MAX_PAYLOAD) {
+                    // Retry once with room for snprintf's NUL outside the wire payload.
+                    st = get_caps(OECP_UDS_MAX_PAYLOAD + 1u);
+                }
+                if (st == OECP_OK && (out_n > reply.size() || out_n > OECP_UDS_MAX_PAYLOAD)) {
+                    st = OECP_ERR_CAPACITY;
+                }
                 reply.resize(st == OECP_OK ? out_n : 0);
                 break;
             }

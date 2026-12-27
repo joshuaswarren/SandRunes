@@ -33,18 +33,19 @@ struct mock_state {
     int open_calls = 0;
     int reset_calls = 0;
     int close_calls = 0;
+    std::string caps_json = "{\"oecp_version\":\"1.0\",\"supported_levels\":[0,1]}";
 };
 
-static oecp_status_t mock_caps_json(void *, char * buf, size_t cap, size_t * out_len) {
-    static const char k_json[] = "{\"oecp_version\":\"1.0\",\"supported_levels\":[0,1]}";
-    const size_t n = sizeof(k_json) - 1;
+static oecp_status_t mock_caps_json(void * ctx, char * buf, size_t cap, size_t * out_len) {
+    const auto & json = static_cast<mock_state *>(ctx)->caps_json;
     if (out_len) {
-        *out_len = n;
+        *out_len = json.size();
     }
-    if (!buf || cap < n) {
+    // Like the native snprintf writer, require space for a trailing NUL.
+    if (!buf || cap <= json.size()) {
         return OECP_ERR_CAPACITY;
     }
-    std::memcpy(buf, k_json, n);
+    std::memcpy(buf, json.c_str(), json.size() + 1);
     return OECP_OK;
 }
 
@@ -474,6 +475,34 @@ static void test_mock_engine_and_uds() {
     CHECK(bad_dec.status_or_flags == OECP_ERR_INTEGRITY);
     ::close(sv[0]);
     bad_thr.join();
+
+    // Pad valid JSON to the old buffer boundary and both sides of the wire limit.
+    for (uint32_t n : { 4096u, OECP_UDS_MAX_PAYLOAD, OECP_UDS_MAX_PAYLOAD + 1u }) {
+        st.caps_json.resize(n, ' ');
+        std::vector<char> direct(n + 1);
+        size_t len = 0;
+        CHECK(oecp_get_capabilities_json(eng, direct.data(), direct.size(), &len) == OECP_OK);
+        CHECK(len == n);
+
+        CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        oecp_status_t rc = OECP_ERR_INTERNAL;
+        std::thread caps_thr([&]() {
+            rc = llama_oecp_uds_handle_client_fd(eng, sv[1]);
+            ::close(sv[1]);
+        });
+        uds_rpc(sv[0], OECP_UDS_OP_GET_CAPABILITIES, 1ULL, 0u, {}, &rh, rb);
+        if (n <= OECP_UDS_MAX_PAYLOAD) {
+            CHECK(rh.status_or_flags == OECP_OK && rb.size() == len);
+            CHECK(std::memcmp(rb.data(), direct.data(), len) == 0);
+        } else {
+            CHECK(rh.status_or_flags == OECP_ERR_CAPACITY && rb.empty());
+            uds_rpc(sv[0], OECP_UDS_OP_PING, 2ULL, 0u, {}, &rh, rb);
+            CHECK(rh.status_or_flags == OECP_OK && rb.empty());
+        }
+        ::close(sv[0]);
+        caps_thr.join();
+        CHECK(rc == OECP_OK);
+    }
 #endif
 
     oecp_engine_destroy(eng);
