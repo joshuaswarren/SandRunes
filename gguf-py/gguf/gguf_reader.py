@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 import os
+import struct
 import sys
 from collections import OrderedDict
 from typing import Any, Literal, NamedTuple, TypeVar, Union
@@ -260,6 +261,28 @@ class GGUFReader:
             offs += int(alen.nbytes)
             aparts: list[npt.NDArray[Any]] = [raw_itype, alen]
             data_idxs: list[int] = []
+            if alen[0] and raw_itype[0] == GGUFValueType.STRING:
+                # Token and merge tables can have hundreds of thousands of strings.
+                # Skip scalar-field dispatch but keep both mmap views for metadata tools.
+                length_dtype = np.dtype(np.uint64).newbyteorder(self.byte_order)
+                unpack_length = struct.Struct(length_dtype.str[0] + 'Q').unpack_from
+                buf = self.data
+                end = buf.nbytes
+                for _ in range(int(alen[0])):
+                    start = offs + 8
+                    if start > end:
+                        raise ValueError('Truncated GGUF string length')
+                    length = unpack_length(buf, offs)[0]
+                    if length > GGUF_MAX_STRING_LENGTH:
+                        raise ValueError(f'String length {length} exceeds maximum {GGUF_MAX_STRING_LENGTH}')
+                    if length > end - start:
+                        raise ValueError(f'String length {length} exceeds remaining file size {end - start}')
+                    aparts.append(np.ndarray(1, dtype=length_dtype, buffer=buf, offset=offs))
+                    data_idxs.append(len(aparts))
+                    aparts.append(np.ndarray(length, dtype=np.uint8, buffer=buf, offset=start))
+                    offs = start + length
+                return offs - orig_offs, aparts, data_idxs, types + [GGUFValueType.STRING]
+
             # FIXME: Handle multi-dimensional arrays properly instead of flattening
             for idx in range(alen[0]):
                 curr_size, curr_parts, curr_idxs, curr_types = self._get_field_parts(offs, raw_itype[0])
