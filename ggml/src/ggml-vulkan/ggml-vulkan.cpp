@@ -850,6 +850,12 @@ static inline bool ggml_vk_agx_tuning_disabled() {
     return ggml_vk_env_is_enabled("GGML_VK_DISABLE_AGX_TUNING", false);
 }
 
+static inline bool ggml_vk_gdn_borealis_col4(const vk_device & device) {
+    return device->is_borealis && device->subgroup_size == 32u && device->subgroup_arithmetic &&
+        std::strstr(device->properties.deviceName.data(), "Apple M2 Max") != nullptr &&
+        !ggml_vk_agx_tuning_disabled();
+}
+
 static inline bool ggml_vk_moe_tpe_tile_disabled() {
     return ggml_vk_agx_tuning_disabled() || ggml_vk_env_is_enabled("GGML_VK_DISABLE_MOE_TPE_TILE", false);
 }
@@ -9315,6 +9321,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             // so one 32-lane subgroup owns 4 adjacent V columns and loads k/q/g/beta once for all 4 while
             // n_tokens <= 8 keeps the 1-column decode pipeline (55-61 GPRs, 1024 threads).
             const bool hk_col4 = agx_dec_active && ggml_vk_is_honeykrisp(device->driver_id);
+            // Reuse the four-column prefill scan on M2 Max Borealis, keeping its old decode pipeline.
+            const bool borealis_col4 = S_V == 128u && ggml_vk_gdn_borealis_col4(device);
             const uint32_t col4_cols = 4u;
             const std::array<uint32_t, 3> col4_wg_denoms = {1u, 1u, col4_cols};
 
@@ -9347,7 +9355,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     : gdn_data;
                 for (uint32_t rep = 0; rep < 2; rep++) {
                     const std::string name = std::string(gdn_names[si][kda]) + (rep ? "_rep" : "");
-                    if (hk_col4 && prefill_sg == 1u) {
+                    if ((hk_col4 || borealis_col4) && prefill_sg == 1u) {
                         const std::string col4_name = name + "_col4";
                         ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net[si][kda][rep],
                             col4_name.c_str(), gated_delta_net_f32_nocluster_col4_len, (const void *)gated_delta_net_f32_nocluster_col4_data,
@@ -9381,7 +9389,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     "main", 10, sizeof(vk_op_gated_delta_net_prologue_push_constants),
                     dec_wg_denoms, {S_V, gdn_subgroup_size, dec_lanes, 0u}, 1, true, true, gdn_subgroup_size);
             } else {
-                if (need_multi_sg_decode) {
+                if (need_multi_sg_decode || borealis_col4) {
                     const std::array<uint32_t, 3> dec_wg_denoms = {1u, 1u, base_cols_per_wg};
                     for (uint32_t kda = 0; kda < 2; kda++) {
                         for (uint32_t rep = 0; rep < 2; rep++) {
@@ -10819,6 +10827,9 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->properties = props2.properties;
         device->vendor_id = device->properties.vendorID;
         device->driver_id = driver_props.driverID;
+        // Borealis reports the Mesa vendor ID; pair the non-standard driver ID with its name.
+        device->is_borealis = device->vendor_id == VK_VENDOR_ID_MESA &&
+            static_cast<int>(device->driver_id) == 35 && std::strcmp(driver_props.driverName.data(), "Borealis") == 0;
 
         // the i915 kernel driver cancels work that stays in the queue for more than 20 seconds
         device->limit_pending_work = physical_device_drm && drm_props.hasRender &&
@@ -20511,7 +20522,10 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
     const bool turing_ok = (ctx->device->architecture != vk_device_architecture::NVIDIA_TURING) ||
                            (nsm != 0 && uint64_t(4u) * H * n_seqs <= nsm);
     const uint32_t cm_f16_V = ctx->device->gdn_cm_f16_v;
-    const bool use_cm_f16 = !use_cm && cm_f16 && turing_ok &&
+    // On M2 Max Borealis, the register scan beats FP16 CM1 at these prefill shapes.
+    const bool prefer_col4 = S_k == 128u && S_v == 128u && H >= 16u && H <= 32u && n_seqs == 1u && !replay &&
+        n_tokens >= 64u && n_tokens <= 512u && ggml_vk_gdn_borealis_col4(ctx->device);
+    const bool use_cm_f16 = !use_cm && cm_f16 && turing_ok && !prefer_col4 &&
         src_g->ne[0] == 1 && S_k == 128 && (S_v % cm_f16_V == 0) && K == 1 && n_tokens >= cm_min_tokens && !keep;
 
     const bool use_cm2 = use_cm && ctx->device->coopmat2;
