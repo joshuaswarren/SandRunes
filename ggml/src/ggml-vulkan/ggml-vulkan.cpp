@@ -812,6 +812,14 @@ static inline bool ggml_vk_is_honeykrisp(vk::DriverId id) {
     return static_cast<int>(id) == 26;
 }
 
+static inline bool ggml_vk_is_borealis(const vk_device & device) {
+    return device && device->is_borealis;
+}
+
+static inline bool ggml_vk_is_apple_linux(const vk_device & device) {
+    return device && (ggml_vk_is_honeykrisp(device->driver_id) || device->is_borealis);
+}
+
 static inline bool ggml_vk_is_kosmickrisp(vk::DriverId id) {
     // Khronos VK_DRIVER_ID_MESA_KOSMICKRISP = 28 (Mesa Vulkan 1.4 on Apple Metal)
     return static_cast<int>(id) == 28;
@@ -822,12 +830,21 @@ static inline bool ggml_vk_kosmickrisp_agx_tuning_enabled() {
 }
 
 static inline bool ggml_vk_is_apple_mesa(vk::DriverId id) {
-    return ggml_vk_is_honeykrisp(id) || ggml_vk_is_kosmickrisp(id);
+    return ggml_vk_is_honeykrisp(id) || static_cast<int>(id) == 35 || ggml_vk_is_kosmickrisp(id);
 }
 
 static inline bool ggml_vk_is_apple_agx_tuned(vk::DriverId id) {
     return ggml_vk_is_honeykrisp(id) ||
         (ggml_vk_is_kosmickrisp(id) && ggml_vk_kosmickrisp_agx_tuning_enabled());
+}
+
+static inline bool ggml_vk_is_apple_mesa_dev(const vk_device & device) {
+    return device && (ggml_vk_is_apple_linux(device) || ggml_vk_is_kosmickrisp(device->driver_id));
+}
+
+static inline bool ggml_vk_is_apple_agx_prefill_tuned(const vk_device & device) {
+    return device && (ggml_vk_is_apple_linux(device) ||
+        (ggml_vk_is_kosmickrisp(device->driver_id) && ggml_vk_kosmickrisp_agx_tuning_enabled()));
 }
 
 static inline bool ggml_vk_is_moltenvk_apple(const vk_device & device) {
@@ -848,6 +865,11 @@ static inline bool ggml_vk_is_apple_m4(const vk_device & device) {
 
 static inline bool ggml_vk_agx_tuning_disabled() {
     return ggml_vk_env_is_enabled("GGML_VK_DISABLE_AGX_TUNING", false);
+}
+
+static inline bool ggml_vk_gdn_borealis_col4(const vk_device & device) {
+    return device && ggml_vk_is_borealis(device) && device->subgroup_size == 32u && device->subgroup_arithmetic &&
+        !ggml_vk_agx_tuning_disabled();
 }
 
 static inline bool ggml_vk_moe_tpe_tile_disabled() {
@@ -871,7 +893,7 @@ static inline bool ggml_vk_intel_gen9_moe_tiles_eligible(const vk_device & devic
 
 static inline bool ggml_vk_hk_scalar_8w_eligible(const vk_device & device) {
     return device &&
-           ggml_vk_is_honeykrisp(device->driver_id) &&
+           ggml_vk_is_apple_linux(device) &&
            !device->coopmat_support &&
            !device->tunables.agx_tuning_disabled &&
            device->fp16 &&
@@ -882,7 +904,7 @@ static inline bool ggml_vk_hk_scalar_8w_eligible(const vk_device & device) {
 static inline bool ggml_vk_is_macos_apple_coopmat(const vk_device & device) {
     // Scope upstream #36137 64x128 coopmat tile + SHMEM_STRIDE_PAD=2 strictly to
     // macOS Apple GPUs (VK_VENDOR_ID_APPLE / KosmicKrisp without AGX 0x6f tuning).
-    // Linux Honeykrisp 0x6f keeps its 16-warp 128x128 BK=64 / MoE BK=32 hierarchy.
+    // Linux Honeykrisp / Borealis keeps its 16-warp 128x128 BK=64 / MoE BK=32 hierarchy.
     if (!device || !device->coopmat_support ||
         device->subgroup_size != 32u || !ggml_vk_device_supports_wg256(device)) {
         return false;
@@ -892,7 +914,7 @@ static inline bool ggml_vk_is_macos_apple_coopmat(const vk_device & device) {
         (16u % device->coopmat_k) != 0u) {
         return false;
     }
-    if (ggml_vk_is_honeykrisp(device->driver_id)) {
+    if (ggml_vk_is_apple_linux(device)) {
         return false;
     }
     if (ggml_vk_is_apple_agx_tuned(device->driver_id) && !device->tunables.agx_tuning_disabled) {
@@ -1134,6 +1156,9 @@ static uint32_t ggml_vk_agx_detect_cores(const char * device_name) {
             }
         }
         buf[n] = '\0';
+        if (strstr(buf, "apple,t6050")) return 40u; // M5 Max
+        if (strstr(buf, "apple,t6051")) return 20u; // M5 Pro
+        if (strstr(buf, "apple,t8152")) return 12u; // M6
         if (strstr(buf, "apple,t6041")) return 40u; // M4 Max
         if (strstr(buf, "apple,t6040")) return 20u; // M4 Pro
         if (strstr(buf, "apple,t8132")) return 10u; // M4
@@ -1153,6 +1178,9 @@ static uint32_t ggml_vk_agx_detect_cores(const char * device_name) {
     }
 #endif
     if (device_name) {
+        if (strstr(device_name, "Apple M5 Max")) return 40u;
+        if (strstr(device_name, "Apple M5 Pro")) return 20u;
+        if (strstr(device_name, "Apple M6")) return 12u;
         if (strstr(device_name, "Apple M4 Max")) return 40u;
         if (strstr(device_name, "Apple M4 Pro")) return 20u;
         if (strstr(device_name, "Apple M4")) return 10u;
@@ -1171,6 +1199,9 @@ static uint32_t ggml_vk_agx_detect_cores(const char * device_name) {
         if (strstr(device_name, "G16C")) return 40u;
         if (strstr(device_name, "G16S")) return 20u;
         if (strstr(device_name, "G16G")) return 10u;
+        if (strstr(device_name, "G17C") || strstr(device_name, "G17S")) return 40u;
+        if (strstr(device_name, "G17G")) return 20u;
+        if (strstr(device_name, "G18G")) return 12u;
         if (strstr(device_name, "G15D")) return 80u;
         if (strstr(device_name, "G15C")) return 40u;
         if (strstr(device_name, "G15S")) return 18u;
@@ -2234,7 +2265,7 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
     // Without row split (hsk <= 64) staging is slower, so keep the defaults there.
     // Stock scalar only: FA_COOPMAT1 on 0x6f keeps its own shmem_staging (falsified for quantized KV), and macOS
     // KosmicKrisp / Intel ANV (driver id 28 / VK_VENDOR_ID_INTEL) never match the Honeykrisp driver id (26).
-    if (ggml_vk_is_honeykrisp(device->driver_id) && !device->coopmat_support &&
+    if (ggml_vk_is_apple_linux(device) && !device->coopmat_support &&
         !device->tunables.agx_tuning_disabled && result.row_split == 4) {
         vk_fa_tuning_params staged = result;
         staged.shmem_staging = 1;
@@ -3065,7 +3096,7 @@ static vk_effective_mm_layout ggml_vk_effective_mm_layout(
         ggml_type src0_type,
         ggml_type src1_type) {
     const uint32_t lut_size = ggml_vk_quant_lut_bytes(src0_type);
-    const bool agx_pad0_sh = ggml_vk_is_apple_agx_tuned(device->driver_id) && device->coopmat_support && !device->tunables.agx_tuning_disabled;
+    const bool agx_pad0_sh = ggml_vk_is_apple_agx_prefill_tuned(device) && device->coopmat_support && !device->tunables.agx_tuning_disabled;
     const bool intel_shmem_stride_pad_zero = (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&
                                               device->driver_id == vk::DriverId::eIntelProprietaryWindows) || agx_pad0_sh;
     const bool macos_apple_pad2 = ggml_vk_is_macos_apple_coopmat(device);
@@ -3594,7 +3625,7 @@ static bool ggml_vk_iq4_nl_shape_sb4_eligible(const vk_device & dev, const ggml_
     }
     // Honeykrisp 0x6f N=7 symmetric ABBA on Cascade-3 regressed tg128 by -1.66%
     // (29.540 -> 29.051 tok/s). Keep opt-in via GGML_VK_FORCE_IQ4_NL_SB4=1.
-    if (ggml_vk_is_apple_agx_tuned(dev->driver_id) && !dev->tunables.agx_tuning_disabled &&
+    if (ggml_vk_is_apple_agx_prefill_tuned(dev) && !dev->tunables.agx_tuning_disabled &&
         !ggml_vk_env_is_enabled("GGML_VK_FORCE_IQ4_NL_SB4", false)) {
         return false;
     }
@@ -3651,7 +3682,7 @@ static bool ggml_vk_iq3_sb8_device_ok(const vk_device & dev) {
         return false;
     }
     const bool force_iq3_sb8 = (dev->tunables.iq3_sb8_override == 1);
-    return force_iq3_sb8 || (ggml_vk_is_honeykrisp(dev->driver_id) && !dev->tunables.agx_tuning_disabled);
+    return force_iq3_sb8 || (ggml_vk_is_apple_linux(dev) && !dev->tunables.agx_tuning_disabled);
 }
 
 static bool ggml_vk_iq3_xxs_shape_sb8_eligible(const vk_device & dev, const ggml_tensor * tensor) {
@@ -3702,7 +3733,7 @@ static bool ggml_vk_q3_k_sb8_device_ok(const vk_device & dev) {
         return false;
     }
     const bool force_q3_k_sb8 = (dev->tunables.q3_k_sb8_override == 1);
-    return force_q3_k_sb8 || (ggml_vk_is_honeykrisp(dev->driver_id) && !dev->tunables.agx_tuning_disabled);
+    return force_q3_k_sb8 || (ggml_vk_is_apple_linux(dev) && !dev->tunables.agx_tuning_disabled);
 }
 
 static bool ggml_vk_q3_k_shape_sb8_eligible(const vk_device & dev, const ggml_tensor * tensor) {
@@ -3733,7 +3764,7 @@ static bool ggml_vk_q2_k_sb4_device_ok(const vk_device & dev) {
         return false;
     }
     const bool force_q2_k_sb4 = (dev->tunables.q2_k_sb4_override == 1);
-    return force_q2_k_sb4 || (ggml_vk_is_honeykrisp(dev->driver_id) && !dev->tunables.agx_tuning_disabled);
+    return force_q2_k_sb4 || (ggml_vk_is_apple_linux(dev) && !dev->tunables.agx_tuning_disabled);
 }
 
 static bool ggml_vk_q2_k_shape_sb4_eligible(const vk_device & dev, const ggml_tensor * tensor) {
@@ -4762,7 +4793,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         m_align =  64;
         s_align =  32;
 
-        if (ggml_vk_is_apple_agx_tuned(device->driver_id) && !device->tunables.agx_tuning_disabled) {
+        if (ggml_vk_is_apple_agx_prefill_tuned(device) && !device->tunables.agx_tuning_disabled) {
             if (!device->coopmat_support) {
                 s_warptile       = { 128, 64, 16, 16, 16, 16, 2, 2, 2, 1, 32 };
                 s_warptile_mmq   = { 128, 64, 16, 32, 16, 16, 2, 2, 2, 1, 32 };
@@ -5238,7 +5269,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     }
 #endif
 
-    const bool agx_pad0_sp = ggml_vk_is_apple_agx_tuned(device->driver_id) && device->coopmat_support && !device->tunables.agx_tuning_disabled;
+    const bool agx_pad0_sp = ggml_vk_is_apple_agx_prefill_tuned(device) && device->coopmat_support && !device->tunables.agx_tuning_disabled;
     const bool macos_apple_pad2_sp = ggml_vk_is_macos_apple_coopmat(device);
     const bool intel_roll_scalar_k = device->vendor_id == VK_VENDOR_ID_INTEL && !device->coopmat_support && !device->integer_dot_product && !device->tunables.agx_tuning_disabled;
     // Widening 2-byte-aligned packed16 loads to 8 elements helps AGX and Intel ANV,
@@ -5262,7 +5293,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             spec.push_back(0u);  // constantID=13: APPLY_SLM_A_RESHAPE = false
         } else if (intel_roll_scalar_k ||
                    (!device->coopmat_support && !device->tunables.agx_tuning_disabled &&
-                    (((ggml_vk_is_kosmickrisp_apple(device) || ggml_vk_is_honeykrisp(device->driver_id)) && spec.size() >= 4 && spec[3] == 32u) ||
+                    (((ggml_vk_is_kosmickrisp_apple(device) || ggml_vk_is_apple_linux(device)) && spec.size() >= 4 && spec[3] == 32u) ||
                      (ggml_vk_is_moltenvk_apple(device) &&
                       spec.size() >= 4 && spec[3] == 32u &&
                       spec[0] == 128u && spec[1] == 64u && spec[2] == 16u)))) {
@@ -5305,7 +5336,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             spec[14] = 1u;  // constantID=14: RDNA2 ROLL_SCALAR_K
         }
         if (!device->coopmat_support && !device->tunables.agx_tuning_disabled && spec.size() > 14) {
-            if (ggml_vk_is_honeykrisp(device->driver_id) && spec[3] == 32u) {
+            if (ggml_vk_is_apple_linux(device) && spec[3] == 32u) {
                 // Stock (non-coopmat) Mesa Honeykrisp: rolled scalar K-loop cuts AGX register pressure across
                 // non-LUT quantized/SB8/MXFP4_SB16 BK=32 mul_mm tiles (+22.0% Q6_K, +18.4% Q3_K, +10.7% Q5_K,
                 // +9.5% Q2_K, +8.7% MXFP4_SB16, +7.1% Q8_0, +3.5% Q4_K; Qwopus3.5-4B pp512 +10.51%, LFM3-1.7B +6.36%).
@@ -5388,7 +5419,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     tc.align = 64;
                 }
             }
-            if (device->coopmat_support && ggml_vk_is_apple_agx_tuned(device->driver_id) &&
+            if (device->coopmat_support && ggml_vk_is_apple_agx_prefill_tuned(device) &&
                 tc.warptile.size() > 3 && tc.warptile[3] == 64) {
                 const vk_effective_mm_layout eff_layout = ggml_vk_effective_mm_layout(
                     device, tc.warptile, key.mul_mat_id, key.f16acc, key.type_a, key.type_b);
@@ -5820,7 +5851,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         std::vector<vk_tile_config> tc_mmq_id = tc_mmq;
         if (device->vendor_id == VK_VENDOR_ID_INTEL) {
             tc_mmq_id[2] = { { 512, 128, 128, 32, 32, 32, 2, device->coopmat_m, device->coopmat_n, device->coopmat_k, 32 }, { 128, 128, 1 }, 32 };
-        } else if (ggml_vk_is_apple_agx_tuned(device->driver_id) && !device->tunables.agx_tuning_disabled) {
+        } else if (ggml_vk_is_apple_agx_prefill_tuned(device) && !device->tunables.agx_tuning_disabled) {
             tc_mm_id[0]  = { s_warptile_id,    s_mmqid_wg_denoms, s_warptile_id[3] };
             tc_mmq_id[0] = { s_warptile_mmqid, s_mmqid_wg_denoms, s_warptile_mmqid[3] };
             tc_mm_id[1]  = { m_warptile_id,    m_mmqid_wg_denoms, m_warptile_id[3] };
@@ -6869,7 +6900,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 return last;
             };
         }
-        if (ggml_vk_is_apple_agx_tuned(device->driver_id) && !device->tunables.agx_tuning_disabled) {
+        if (ggml_vk_is_apple_agx_prefill_tuned(device) && !device->tunables.agx_tuning_disabled) {
             device->matmul_id_tile_selector = [](uint32_t m, uint32_t n, uint32_t /*k*/, uint32_t /*shader_core_count*/,
                                                  const std::vector<vk_matmul_pipeline_pair>& configs) -> uint32_t {
                 if (configs.size() <= 1) return 0;
@@ -8608,6 +8639,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_norm_mul_add_f32, "norm_mul_add_f32", norm_mul_add_f32_len, norm_mul_add_f32_data, "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {}, 1, true);
     ggml_vk_create_pipeline(device, device->pipeline_group_norm_f32, "group_norm_f32", group_norm_f32_len, group_norm_f32_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, {}, 1);
 
+    // Keep Borealis on its existing shared-memory reduction for n=1 decode while accelerating multi-token prefill.
     const bool rms_subgroups = (device->vendor_id == VK_VENDOR_ID_INTEL || device->vendor_id == VK_VENDOR_ID_NVIDIA || device->vendor_id == VK_VENDOR_ID_AMD || ((ggml_vk_is_apple_agx_tuned(device->driver_id) || (ggml_vk_is_kosmickrisp_apple(device) && (!ggml_vk_is_apple_m4(device) || device->tunables.apple_m4_experimental)) || ggml_vk_is_moltenvk_apple(device)) && !device->tunables.agx_tuning_disabled)) && device->subgroup_arithmetic && device->subgroup_require_full_support;
     const uint32_t rms_set_rows_block_size = 128;
     // the unrolled fixed-count loop variants miscompile on Qualcomm's driver
@@ -9308,12 +9340,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 (ggml_vk_is_apple_agx_tuned(device->driver_id) ||
                  (ggml_vk_is_moltenvk_apple(device) && ggml_vk_is_apple_m4(device) && device->subgroup_require_full_support)) &&
                 !ggml_vk_agx_tuning_disabled() && gdn_subgroup_size == 32u && device->subgroup_arithmetic;
-
-            // Honeykrisp 0x6f: for multi-token scans (n_tokens > 8, while prefill_sg == 1), the clustered
-            // 4-lane-per-column specialization hits 255 GPRs (17-48 spills, 384 threads). Run the 4-column
-            // register shard (gated_delta_net_f32_nocluster_col4, 107-113 GPRs, 0 spills, 832-896 threads)
-            // so one 32-lane subgroup owns 4 adjacent V columns and loads k/q/g/beta once for all 4 while
-            // n_tokens <= 8 keeps the 1-column decode pipeline (55-61 GPRs, 1024 threads).
+            // Reuse the four-column prefill scan on Borealis while keeping its existing decode pipeline.
+            const bool borealis_col4 = S_V == 128u && ggml_vk_gdn_borealis_col4(device);
             const bool hk_col4 = agx_dec_active && ggml_vk_is_honeykrisp(device->driver_id);
             const uint32_t col4_cols = 4u;
             const std::array<uint32_t, 3> col4_wg_denoms = {1u, 1u, col4_cols};
@@ -9347,7 +9375,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     : gdn_data;
                 for (uint32_t rep = 0; rep < 2; rep++) {
                     const std::string name = std::string(gdn_names[si][kda]) + (rep ? "_rep" : "");
-                    if (hk_col4 && prefill_sg == 1u) {
+                    if ((hk_col4 || borealis_col4) && prefill_sg == 1u) {
                         const std::string col4_name = name + "_col4";
                         ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net[si][kda][rep],
                             col4_name.c_str(), gated_delta_net_f32_nocluster_col4_len, (const void *)gated_delta_net_f32_nocluster_col4_data,
@@ -9381,29 +9409,48 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     "main", 10, sizeof(vk_op_gated_delta_net_prologue_push_constants),
                     dec_wg_denoms, {S_V, gdn_subgroup_size, dec_lanes, 0u}, 1, true, true, gdn_subgroup_size);
             } else {
-                if (need_multi_sg_decode) {
-                    const std::array<uint32_t, 3> dec_wg_denoms = {1u, 1u, base_cols_per_wg};
+                if (borealis_col4) {
+                    // Match Honeykrisp PR #504 1-column decode pipeline (55-61 GPRs, 0 spills, 1024 threads/core).
+                    const std::array<uint32_t, 3> dec_wg_denoms = {1u, 1u, 1u};
                     for (uint32_t kda = 0; kda < 2; kda++) {
                         for (uint32_t rep = 0; rep < 2; rep++) {
                             const std::string name = std::string(gdn_names[si][kda]) + (rep ? "_dec_rep" : "_dec");
                             ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net_decode[si][kda][rep],
-                                name.c_str(), gdn_len, gdn_data,
+                                name.c_str(), gated_delta_net_f32_nocluster_len, (const void *)gated_delta_net_f32_nocluster_data,
                                 "main", 12, sizeof(vk_op_gated_delta_net_push_constants),
-                                dec_wg_denoms, {S_V, kda, gdn_subgroup_size, lanes_per_column, uint32_t(gdn_packed_rows), rep}, 1, true, use_subgroup_ops, gdn_subgroup_size);
+                                dec_wg_denoms, {S_V, kda, gdn_subgroup_size, gdn_subgroup_size, 0u, rep}, 1, true, true, gdn_subgroup_size);
                         }
                     }
+                    const std::string pro_name = std::string(gdn_names[si][0]) + "_prologue";
+                    ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net_prologue[si],
+                        pro_name.c_str(), gated_delta_net_prologue_f32_nocluster_len, (const void *)gated_delta_net_prologue_f32_nocluster_data,
+                        "main", 10, sizeof(vk_op_gated_delta_net_prologue_push_constants),
+                        dec_wg_denoms, {S_V, gdn_subgroup_size, gdn_subgroup_size, 0u}, 1, true, true, gdn_subgroup_size);
+                } else {
+                    if (need_multi_sg_decode) {
+                        const std::array<uint32_t, 3> dec_wg_denoms = {1u, 1u, base_cols_per_wg};
+                        for (uint32_t kda = 0; kda < 2; kda++) {
+                            for (uint32_t rep = 0; rep < 2; rep++) {
+                                const std::string name = std::string(gdn_names[si][kda]) + (rep ? "_dec_rep" : "_dec");
+                                ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net_decode[si][kda][rep],
+                                    name.c_str(), gdn_len, gdn_data,
+                                    "main", 12, sizeof(vk_op_gated_delta_net_push_constants),
+                                    dec_wg_denoms, {S_V, kda, gdn_subgroup_size, lanes_per_column, uint32_t(gdn_packed_rows), rep}, 1, true, use_subgroup_ops, gdn_subgroup_size);
+                            }
+                        }
+                    }
+                    const size_t pro_len = use_clustered_reduce
+                        ? gated_delta_net_prologue_f32_len
+                        : (use_subgroup_reduce ? gated_delta_net_prologue_f32_nocluster_len : gated_delta_net_prologue_f32_shmem_len);
+                    const void * pro_data = use_clustered_reduce
+                        ? (const void *)gated_delta_net_prologue_f32_data
+                        : (use_subgroup_reduce ? (const void *)gated_delta_net_prologue_f32_nocluster_data : (const void *)gated_delta_net_prologue_f32_shmem_data);
+                    const std::string pro_name = std::string(gdn_names[si][0]) + "_prologue";
+                    ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net_prologue[si],
+                        pro_name.c_str(), pro_len, pro_data,
+                        "main", 10, sizeof(vk_op_gated_delta_net_prologue_push_constants),
+                        {1u, 1u, base_cols_per_wg}, {S_V, gdn_subgroup_size, lanes_per_column, uint32_t(gdn_packed_rows)}, 1, true, use_subgroup_ops, gdn_subgroup_size);
                 }
-                const size_t pro_len = use_clustered_reduce
-                    ? gated_delta_net_prologue_f32_len
-                    : (use_subgroup_reduce ? gated_delta_net_prologue_f32_nocluster_len : gated_delta_net_prologue_f32_shmem_len);
-                const void * pro_data = use_clustered_reduce
-                    ? (const void *)gated_delta_net_prologue_f32_data
-                    : (use_subgroup_reduce ? (const void *)gated_delta_net_prologue_f32_nocluster_data : (const void *)gated_delta_net_prologue_f32_shmem_data);
-                const std::string pro_name = std::string(gdn_names[si][0]) + "_prologue";
-                ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net_prologue[si],
-                    pro_name.c_str(), pro_len, pro_data,
-                    "main", 10, sizeof(vk_op_gated_delta_net_prologue_push_constants),
-                    {1u, 1u, base_cols_per_wg}, {S_V, gdn_subgroup_size, lanes_per_column, uint32_t(gdn_packed_rows)}, 1, true, use_subgroup_ops, gdn_subgroup_size);
             }
         }
 
@@ -10106,7 +10153,7 @@ static void ggml_vk_tier13_init_device(
         return;
     }
 
-    const bool is_hk = ggml_vk_is_honeykrisp(device->driver_id);
+    const bool is_hk = ggml_vk_is_apple_linux(device);
     const bool is_amd_prop = (device->vendor_id == VK_VENDOR_ID_AMD &&
                               device->driver_id == vk::DriverId::eAmdProprietary);
 
@@ -10323,7 +10370,7 @@ static uint32_t ggml_vk_tier13_apply_dispatch_overrides(
     if (!state || (!state->autotune_loaded && !state->tc_select_enabled) || configs.empty()) {
         return default_idx;
     }
-    const bool is_hk = ggml_vk_is_honeykrisp(device->driver_id);
+    const bool is_hk = ggml_vk_is_apple_linux(device);
     const uint32_t count = static_cast<uint32_t>(configs.size());
     uint32_t idx = default_idx < count ? default_idx : (count - 1u);
 
@@ -10550,7 +10597,7 @@ static ggml_vk_autotune::fa_dispatch_override ggml_vk_tier13_query_fa_override(
         return out;
     }
 
-    const bool is_hk = ggml_vk_is_honeykrisp(device->driver_id);
+    const bool is_hk = ggml_vk_is_apple_linux(device);
     out = ggml_vk_autotune::select_fa_dispatch_override(
         state->autotune_db,
         state->vendor_slug,
@@ -10819,6 +10866,10 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->properties = props2.properties;
         device->vendor_id = device->properties.vendorID;
         device->driver_id = driver_props.driverID;
+        // Borealis reports the Mesa vendor ID; pair the non-standard driver ID with its name.
+        device->is_borealis = device->vendor_id == VK_VENDOR_ID_MESA &&
+            static_cast<int>(device->driver_id) == 35 &&
+            std::strcmp(driver_props.driverName.data(), "Borealis") == 0;
 
         // the i915 kernel driver cancels work that stays in the queue for more than 20 seconds
         device->limit_pending_work = physical_device_drm && drm_props.hasRender &&
@@ -10886,7 +10937,7 @@ vk_device ggml_vk_get_device(size_t idx) {
             device->shader_core_count = amd_shader_core_properties2_props.activeComputeUnitCount;
         } else if (device->vendor_id == VK_VENDOR_ID_INTEL) {
             device->shader_core_count = ggml_vk_intel_shader_core_count(device->physical_device);
-        } else if (ggml_vk_is_apple_mesa(device->driver_id) ||
+        } else if (ggml_vk_is_apple_mesa_dev(device) ||
                    (ggml_vk_is_moltenvk_apple(device) && ggml_vk_is_apple_m4(device))) {
             const char * agx_cores_env = getenv("GGML_VK_AGX_CORES");
             const uint32_t detected_cores = ggml_vk_agx_detect_cores(device->properties.deviceName.data());
@@ -10934,7 +10985,7 @@ vk_device ggml_vk_get_device(size_t idx) {
                                 (vk11_props.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eVote);
 
         // Submit at least every 100 nodes, in case there are workloads without as much matmul.
-        device->max_nodes_per_submit = (ggml_vk_is_apple_mesa(device->driver_id) && !device->tunables.agx_tuning_disabled) ? 4096 : 100;
+        device->max_nodes_per_submit = (ggml_vk_is_apple_mesa_dev(device) && !device->tunables.agx_tuning_disabled) ? 4096 : 100;
         if (!device->tunables.has_min_split_gflops &&
             ggml_vk_is_apple_mesa(device->driver_id) &&
             !device->tunables.agx_tuning_disabled) {
@@ -11839,7 +11890,7 @@ vk_device ggml_vk_get_device(size_t idx) {
 
             // Honeykrisp driver for Asahi Linux doesn't report VK_VENDOR_ID_APPLE.
             // Apply Honeykrisp tuning when enabled; keep KosmicKrisp conservative unless opted in via GGML_VK_KOSMICKRISP_AGX_TUNING=1.
-            if (ggml_vk_is_apple_agx_tuned(device->driver_id)) {
+            if (ggml_vk_is_apple_agx_prefill_tuned(device)) {
                 const bool disable_agx_s = device->tunables.agx_tuning_disabled;
                 const bool enable_agx_l = device->coopmat_support &&
                                           !disable_agx_s &&
@@ -13244,13 +13295,13 @@ static uint32_t ggml_vk_guess_split_k(ggml_backend_vk_context * ctx, uint32_t m,
     }
 
     const bool rdna = ctx->device->architecture == AMD_RDNA3 || ctx->device->architecture == AMD_RDNA4;
-    const bool agx = ggml_vk_is_apple_agx_tuned(ctx->device->driver_id);
+    const bool agx = ggml_vk_is_apple_agx_prefill_tuned(ctx->device);
     uint32_t split_k = narrow_n && ctx->device->shader_core_count == 0 ? 8u : 1u;
     if (narrow_n && agx && n <= 16u && k >= 2048u) {
         const uint32_t env_sk = ggml_vk_agx_bn8_split_k();
         if (env_sk != 0u) {
             split_k = env_sk;
-        } else if (ggml_vk_is_honeykrisp(ctx->device->driver_id) && ctx->device->coopmat_support &&
+        } else if (ggml_vk_is_apple_linux(ctx->device) && ctx->device->coopmat_support &&
                    !ctx->device->coopmat2 && !ggml_vk_agx_tuning_disabled()) {
             // Silicon-verified (#143) M1 Pro 0x6f narrow split_k defaults.
             if (m >= 65536u) {
@@ -14026,7 +14077,7 @@ static bool ggml_vk_agx_bf16_f16_eligible(
     if (!ggml_vk_agx_bf16_f16_enabled()) {
         return false;
     }
-    if (!ggml_vk_is_honeykrisp(ctx->device->driver_id) ||
+    if (!ggml_vk_is_apple_linux(ctx->device) ||
         !ctx->device->coopmat_support || ctx->device->coopmat2 ||
         ctx->device->coopmat_bf16_support || !ctx->device->fp16 ||
         ggml_vk_agx_tuning_disabled()) {
@@ -14128,10 +14179,10 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
             return false;
         }
         const int env_cm_min_n = ctx->device->tunables.q1_0_cm_min_n;
-        if (env_cm_min_n < 0 && ggml_vk_is_apple_agx_tuned(ctx->device->driver_id) && ctx->device->q1_0_plane_bits < 8u) {
+        if (env_cm_min_n < 0 && ggml_vk_is_apple_agx_prefill_tuned(ctx->device) && ctx->device->q1_0_plane_bits < 8u) {
             return false;
         }
-        const int cm_min_n = (env_cm_min_n >= 0) ? env_cm_min_n : (ggml_vk_is_apple_agx_tuned(ctx->device->driver_id) ? 128 : 32);
+        const int cm_min_n = (env_cm_min_n >= 0) ? env_cm_min_n : (ggml_vk_is_apple_agx_prefill_tuned(ctx->device) ? 128 : 32);
         if (cm_min_n <= 0 || ne11 < (uint64_t)cm_min_n) {
             return false;
         }
@@ -14235,7 +14286,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
                              ctx->device->architecture == vk_device_architecture::AMD_RDNA2 &&
                              !is_coopmat && ctx->device->fp16 && ctx->device->dot2_f16 &&
                              src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32;
-    const bool prefer_f16_b = (is_coopmat && (ggml_is_quantized(src0->type) || (!ctx->device->tunables.agx_tuning_disabled && ggml_vk_is_apple_agx_tuned(ctx->device->driver_id) && (src0->type == GGML_TYPE_F16 || bf16_to_f16))) && src1->type == GGML_TYPE_F32) || rdna2_f16_b;
+    const bool prefer_f16_b = (is_coopmat && (ggml_is_quantized(src0->type) || (!ctx->device->tunables.agx_tuning_disabled && ggml_vk_is_apple_agx_prefill_tuned(ctx->device) && (src0->type == GGML_TYPE_F16 || bf16_to_f16))) && src1->type == GGML_TYPE_F32) || rdna2_f16_b;
 
     const ggml_type y_kernel_type = ggml_vk_mul_mat_b_type(ctx, bf16_to_f16 ? GGML_TYPE_F16 : src0->type, src1, f16_type,
                                         ggml_prec_get_acc(dst), false, can_quantize_y, prefer_f16_b, src0_soa);
@@ -16423,7 +16474,7 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     // Intel & Honeykrisp AGX 0x6f coopmat1 matrix cores prefer f16 activations for quantized MoE weights (+6.3% verified)
     const bool prefer_f16_b = ctx->device->coopmat_support && !ctx->device->coopmat2 &&
                               (ctx->device->vendor_id == VK_VENDOR_ID_INTEL ||
-                               (!ctx->device->tunables.agx_tuning_disabled && ggml_vk_is_apple_agx_tuned(ctx->device->driver_id) &&
+                               (!ctx->device->tunables.agx_tuning_disabled && ggml_vk_is_apple_agx_prefill_tuned(ctx->device) &&
                                 ggml_vk_prec_allows_f16acc(ggml_prec_get_acc(dst)))) &&
                               ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32;
 
@@ -16870,7 +16921,7 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
          src0->type == GGML_TYPE_IQ2_XS || src0->type == GGML_TYPE_IQ2_S);
     const bool enable_mmid_batch = !iq_sub2_prefer_nonbatch &&
         ((mmid_batch_ov == 1) ||
-         (mmid_batch_ov != 0 && (ggml_vk_is_honeykrisp(ctx->device->driver_id) ||
+         (mmid_batch_ov != 0 && (ggml_vk_is_apple_linux(ctx->device) ||
                                  (ggml_vk_is_apple_m4(ctx->device) && !ctx->device->tunables.agx_tuning_disabled))));
     vk_pipeline batch_pipe = nullptr;
     if (enable_mmid_batch && !q1_0_planes && src0_soa == vk_soa_layout::NONE && nei1 >= 2 && nei1 <= 8 && (nei0 * nei1) <= 64 &&
@@ -17146,7 +17197,7 @@ static bool ggml_vk_use_mul_mat_vec_id(const vk_device & device, const ggml_tens
     const bool rdna2_tpe2 = device &&
                             device->vendor_id == VK_VENDOR_ID_AMD &&
                             device->architecture == vk_device_architecture::AMD_RDNA2;
-    const int64_t default_max_tpe = (device && ((device->coopmat_support && !ggml_vk_is_apple_agx_tuned(device->driver_id)) || rdna2_tpe2)) ? 2 : 8;
+    const int64_t default_max_tpe = (device && ((device->coopmat_support && !ggml_vk_is_apple_agx_prefill_tuned(device)) || rdna2_tpe2)) ? 2 : 8;
     const int64_t max_tpe = (device && device->tunables.has_moe_vec_max_tpe) ? device->tunables.moe_vec_max_tpe : default_max_tpe;
     if (max_tpe > 0 && src0->ne[2] > 0 && ids->ne[1] <= 128 && ids->view_offs == 0 && src0->view_offs == 0 && dst->src[1]->view_offs == 0) {
         return (ids->ne[0] * ids->ne[1]) <= (src0->ne[2] * max_tpe);
@@ -17967,7 +18018,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     }
 
     if (!use_sparse && split_k > 1 && N <= max_gqa &&
-        ggml_vk_is_apple_agx_tuned(ctx->device->driver_id) && !ctx->device->tunables.agx_tuning_disabled) {
+        ggml_vk_is_apple_agx_prefill_tuned(ctx->device) && !ctx->device->tunables.agx_tuning_disabled) {
         // Avoid spawning a split-K reduction pass when each split would only handle 1-3 KV blocks.
         const uint32_t kv_blocks = CEIL_DIV(KV, Bc);
         const uint32_t useful_splits = std::max(1u, kv_blocks / 4u);
@@ -20511,7 +20562,10 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
     const bool turing_ok = (ctx->device->architecture != vk_device_architecture::NVIDIA_TURING) ||
                            (nsm != 0 && uint64_t(4u) * H * n_seqs <= nsm);
     const uint32_t cm_f16_V = ctx->device->gdn_cm_f16_v;
-    const bool use_cm_f16 = !use_cm && cm_f16 && turing_ok &&
+    // On Borealis, the 4-column register scan beats FP16 CM1 and clustered scans at these prefill shapes.
+    const bool prefer_col4 = S_k == 128u && S_v == 128u && H >= 16u && H <= 32u && n_seqs == 1u && !replay &&
+        n_tokens >= 64u && n_tokens <= 512u && ggml_vk_gdn_borealis_col4(ctx->device);
+    const bool use_cm_f16 = !use_cm && cm_f16 && turing_ok && !prefer_col4 &&
         src_g->ne[0] == 1 && S_k == 128 && (S_v % cm_f16_V == 0) && K == 1 && n_tokens >= cm_min_tokens && !keep;
 
     const bool use_cm2 = use_cm && ctx->device->coopmat2;
@@ -29921,8 +29975,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             pf_policy.allow_turing_qkv_optin   = ctx->device->enable_prefill_qkv_turing;
             pf_policy.vendor_id                = ctx->device->vendor_id;
             pf_policy.is_turing                = (ctx->device->architecture == vk_device_architecture::NVIDIA_TURING);
-            pf_policy.is_honeykrisp            = ggml_vk_is_honeykrisp(ctx->device->driver_id);
-            pf_policy.is_agx                   = ggml_vk_is_apple_agx_tuned(ctx->device->driver_id);
+            pf_policy.is_honeykrisp            = ggml_vk_is_apple_linux(ctx->device);
+            pf_policy.is_agx                   = ggml_vk_is_apple_agx_prefill_tuned(ctx->device);
             pf_policy.request_phased_b_split   = false;
             pf_policy.request_mmid_batch       = false;
             pf_policy.min_prefill_n            = GGML_VK_PREFILL_FUSION_DEFAULT_MIN_N;
